@@ -5,7 +5,7 @@ struct ContentView: View {
     @StateObject private var presetStore = PresetStore()
     @StateObject private var audio = AudioEngineController()
 
-    @State private var speechText = "Beyond the old gate, the forest remembers."
+    @State private var lineText = "Beyond the old gate, the forest remembers."
     @State private var isImportingAmbiance = false
     @State private var presentedError: PresentedError?
 
@@ -33,10 +33,10 @@ struct ContentView: View {
                 }
         } detail: {
             Form {
-                liveAudioSection
+                audioSection
                 PresetEditorView(store: presetStore, onChange: audio.apply)
                 volumesSection
-                speechSection
+                linesSection
                 ambianceSection
             }
             .formStyle(.grouped)
@@ -49,6 +49,12 @@ struct ContentView: View {
         .onChange(of: presetStore.selectedPresetID) {
             audio.apply(presetStore.selectedPreset)
         }
+        .onChange(of: presetStore.errorMessage) {
+            if let message = presetStore.errorMessage {
+                presentedError = PresentedError(title: "Unable to update library", message: message)
+                presetStore.errorMessage = nil
+            }
+        }
         .fileImporter(
             isPresented: $isImportingAmbiance,
             allowedContentTypes: [.audio],
@@ -57,7 +63,7 @@ struct ContentView: View {
         )
         .alert(item: $presentedError) { error in
             Alert(
-                title: Text("Unable to import ambiance"),
+                title: Text(error.title),
                 message: Text(error.message),
                 dismissButton: .default(Text("OK"))
             )
@@ -83,8 +89,8 @@ struct ContentView: View {
         }
     }
 
-    private var liveAudioSection: some View {
-        Section("Live voice") {
+    private var audioSection: some View {
+        Section("Audio engine") {
             HStack {
                 Label(audio.state.label, systemImage: stateSymbol)
                     .foregroundStyle(stateColor)
@@ -102,8 +108,8 @@ struct ContentView: View {
             }
 
             Label(
-                "Use headphones while monitoring your microphone to prevent feedback.",
-                systemImage: "headphones"
+                "Synthesized lines run through the selected voice effects. Dictation input comes later.",
+                systemImage: "waveform.path.ecg"
             )
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -135,20 +141,47 @@ struct ContentView: View {
         }
     }
 
-    private var speechSection: some View {
-        Section("Text to speech") {
-            TextEditor(text: $speechText)
+    private var linesSection: some View {
+        Section("Lines") {
+            TextEditor(text: $lineText)
                 .frame(minHeight: 88)
 
             HStack {
                 Button {
-                    audio.speak(speechText)
+                    speakAndSaveLine()
                 } label: {
-                    Label("Speak", systemImage: "play.fill")
+                    Label("Speak & Save", systemImage: "play.fill")
                 }
-                .disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button("Stop", action: audio.stopSpeaking)
+            }
+
+            if !presetStore.recentLines.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Recent")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    ForEach(presetStore.recentLines) { line in
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(line.text)
+                                    .lineLimit(2)
+                                Text(presetStore.preset(for: line.presetID).name)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                respeak(line)
+                            } label: {
+                                Label("Speak again", systemImage: "arrow.clockwise")
+                                    .labelStyle(.iconOnly)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -221,13 +254,52 @@ struct ContentView: View {
             }
             try audio.importAmbiance(from: url)
         } catch {
-            presentedError = PresentedError(message: error.localizedDescription)
+            presentedError = PresentedError(
+                title: "Unable to import ambiance",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private func speakAndSaveLine() {
+        let text = lineText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = presetStore.selectedPreset
+
+        Task {
+            do {
+                try await audio.speak(text, preset: preset)
+                try presetStore.saveSpokenLine(text: text, preset: preset)
+            } catch {
+                presentedError = PresentedError(
+                    title: "Unable to speak line",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func respeak(_ line: SpokenLine) {
+        let preset = presetStore.preset(for: line.presetID)
+
+        Task {
+            do {
+                presetStore.selectedPresetID = preset.id
+                audio.apply(preset)
+                try await audio.speak(line.text, preset: preset)
+                try presetStore.markLineSpoken(line)
+            } catch {
+                presentedError = PresentedError(
+                    title: "Unable to speak line",
+                    message: error.localizedDescription
+                )
+            }
         }
     }
 }
 
 private struct PresentedError: Identifiable {
     let id = UUID()
+    let title: String
     let message: String
 }
 

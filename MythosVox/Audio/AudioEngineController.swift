@@ -17,7 +17,7 @@ final class AudioEngineController: ObservableObject {
             case .starting:
                 "Starting…"
             case .running:
-                "Live"
+                "Ready"
             case .failed(let message):
                 message
             }
@@ -41,6 +41,7 @@ final class AudioEngineController: ObservableObject {
     private let pitchEffect = AVAudioUnitTimePitch()
     private let distortionEffect = AVAudioUnitDistortion()
     private let reverbEffect = AVAudioUnitReverb()
+    private let speechPlayer = AVAudioPlayerNode()
     private let voiceMixer = AVAudioMixerNode()
     private let ambiancePlayer = AVAudioPlayerNode()
     private let ambianceMixer = AVAudioMixerNode()
@@ -48,10 +49,13 @@ final class AudioEngineController: ObservableObject {
 
     private var ambianceFile: AVAudioFile?
     private var isGraphConfigured = false
+    private var speechFormat: AVAudioFormat?
+    private var speechGeneration = 0
     private var shouldLoopAmbiance = false
     private var ambianceLoopGeneration = 0
 
     init() {
+        engine.attach(speechPlayer)
         engine.attach(pitchEffect)
         engine.attach(distortionEffect)
         engine.attach(reverbEffect)
@@ -78,11 +82,6 @@ final class AudioEngineController: ObservableObject {
         }
 
         state = .starting
-        guard await requestMicrophoneAccess() else {
-            state = .failed("Microphone access is required")
-            return
-        }
-
         do {
             try configureAudioSession()
             try configureGraphIfNeeded()
@@ -100,26 +99,47 @@ final class AudioEngineController: ObservableObject {
     func stop() {
         shouldLoopAmbiance = false
         ambianceLoopGeneration += 1
+        speechGeneration += 1
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        speechPlayer.stop()
         ambiancePlayer.stop()
         engine.stop()
         deactivateAudioSession()
         state = .stopped
     }
 
-    func speak(_ text: String) {
+    func speak(_ text: String, preset: VoicePreset) async throws {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else {
             return
         }
 
+        try await startIfNeeded()
+        apply(preset)
+
+        speechGeneration += 1
+        let generation = speechGeneration
         speechSynthesizer.stopSpeaking(at: .immediate)
+        speechPlayer.stop()
+        try speechPlayer.playAudio()
+
         let utterance = AVSpeechUtterance(string: trimmedText)
-        utterance.volume = speechVolume * masterVolume
-        speechSynthesizer.speak(utterance)
+        utterance.volume = 1
+        utterance.rate = preset.ttsRate
+        utterance.voice = preset.ttsVoice
+            .flatMap(AVSpeechSynthesisVoice.init(identifier:))
+            ?? AVSpeechSynthesisVoice(language: preset.ttsLanguage)
+        speechSynthesizer.write(utterance) { [weak self] buffer in
+            Task { @MainActor [weak self] in
+                self?.scheduleSpeechBuffer(buffer, generation: generation)
+            }
+        }
     }
 
     func stopSpeaking() {
+        speechGeneration += 1
         speechSynthesizer.stopSpeaking(at: .immediate)
+        speechPlayer.stop()
     }
 
     func importAmbiance(from sourceURL: URL) throws {
@@ -158,21 +178,93 @@ final class AudioEngineController: ObservableObject {
             return
         }
 
-        let input = engine.inputNode
-        let inputFormat = input.inputFormat(forBus: 0)
-        guard inputFormat.channelCount > 0 else {
-            throw AudioEngineError.noInputChannels
+        let outputFormat = engine.outputNode.inputFormat(forBus: 0)
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: outputFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw AudioEngineError.invalidSpeechFormat
+        }
+        speechFormat = format
+
+        try engine.connectNode(speechPlayer, to: pitchEffect, format: format)
+        try engine.connectNode(pitchEffect, to: distortionEffect, format: nil)
+        try engine.connectNode(distortionEffect, to: reverbEffect, format: nil)
+        try engine.connectNode(reverbEffect, to: voiceMixer, format: nil)
+        try engine.connectNode(voiceMixer, to: engine.mainMixerNode, format: nil)
+
+        try engine.connectNode(ambiancePlayer, to: ambianceMixer, format: nil)
+        try engine.connectNode(ambianceMixer, to: engine.mainMixerNode, format: nil)
+        isGraphConfigured = true
+    }
+
+    private func startIfNeeded() async throws {
+        guard state != .running else {
+            return
+        }
+        await start()
+        if case .failed(let message) = state {
+            throw AudioEngineError.engineStartFailed(message)
+        }
+    }
+
+    private func scheduleSpeechBuffer(_ buffer: AVAudioBuffer, generation: Int) {
+        guard generation == speechGeneration,
+              let sourceBuffer = buffer as? AVAudioPCMBuffer,
+              sourceBuffer.frameLength > 0,
+              let outputBuffer = convertSpeechBufferIfNeeded(sourceBuffer)
+        else {
+            return
         }
 
-        engine.connect(input, to: pitchEffect, format: inputFormat)
-        engine.connect(pitchEffect, to: distortionEffect, format: nil)
-        engine.connect(distortionEffect, to: reverbEffect, format: nil)
-        engine.connect(reverbEffect, to: voiceMixer, format: nil)
-        engine.connect(voiceMixer, to: engine.mainMixerNode, format: nil)
+        outputBuffer.frameLength = min(outputBuffer.frameLength, outputBuffer.frameCapacity)
+        speechPlayer.volume = speechVolume
+        speechPlayer.scheduleBuffer(outputBuffer, at: nil)
+    }
 
-        engine.connect(ambiancePlayer, to: ambianceMixer, format: nil)
-        engine.connect(ambianceMixer, to: engine.mainMixerNode, format: nil)
-        isGraphConfigured = true
+    private func convertSpeechBufferIfNeeded(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let speechFormat else {
+            return nil
+        }
+
+        guard !buffer.format.isCompatible(with: speechFormat) else {
+            return buffer
+        }
+
+        guard let converter = AVAudioConverter(from: buffer.format, to: speechFormat) else {
+            state = .failed("Unable to convert synthesized speech format")
+            return nil
+        }
+
+        let ratio = speechFormat.sampleRate / buffer.format.sampleRate
+        let frameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1
+        guard let convertedBuffer = AVAudioPCMBuffer(
+            pcmFormat: speechFormat,
+            frameCapacity: frameCapacity
+        ) else {
+            state = .failed("Unable to allocate synthesized speech buffer")
+            return nil
+        }
+
+        var didProvideInput = false
+        var conversionError: NSError?
+        converter.convert(to: convertedBuffer, error: &conversionError) { _, status in
+            if didProvideInput {
+                status.pointee = .noDataNow
+                return nil
+            }
+            didProvideInput = true
+            status.pointee = .haveData
+            return buffer
+        }
+
+        if let conversionError {
+            state = .failed(conversionError.localizedDescription)
+            return nil
+        }
+        return convertedBuffer
     }
 
     private func startAmbianceLoopIfAvailable() {
@@ -188,7 +280,11 @@ final class AudioEngineController: ObservableObject {
         scheduleAmbianceLoop(ambianceFile, generation: generation)
         scheduleAmbianceLoop(ambianceFile, generation: generation)
         if !ambiancePlayer.isPlaying {
-            ambiancePlayer.play()
+            do {
+                try ambiancePlayer.playAudio()
+            } catch {
+                state = .failed(error.localizedDescription)
+            }
         }
     }
 
@@ -235,21 +331,13 @@ final class AudioEngineController: ObservableObject {
             .appendingPathExtension(sourceURL.pathExtension)
     }
 
-    private func requestMicrophoneAccess() async -> Bool {
-#if os(iOS)
-        await AVAudioApplication.requestRecordPermission()
-#else
-        await AVCaptureDevice.requestAccess(for: .audio)
-#endif
-    }
-
     private func configureAudioSession() throws {
 #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
-            .playAndRecord,
+            .playback,
             mode: .default,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+            options: [.mixWithOthers]
         )
         try session.setActive(true)
 #endif
@@ -266,9 +354,24 @@ final class AudioEngineController: ObservableObject {
 }
 
 private enum AudioEngineError: LocalizedError {
-    case noInputChannels
+    case engineStartFailed(String)
+    case invalidSpeechFormat
 
     var errorDescription: String? {
-        "No microphone input is available"
+        switch self {
+        case .engineStartFailed(let message):
+            message
+        case .invalidSpeechFormat:
+            "Unable to configure synthesized speech format"
+        }
+    }
+}
+
+private extension AVAudioFormat {
+    func isCompatible(with other: AVAudioFormat) -> Bool {
+        commonFormat == other.commonFormat
+            && sampleRate == other.sampleRate
+            && channelCount == other.channelCount
+            && isInterleaved == other.isInterleaved
     }
 }

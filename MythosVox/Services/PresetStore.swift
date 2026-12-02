@@ -4,40 +4,42 @@ import Foundation
 @MainActor
 final class PresetStore: ObservableObject {
     @Published private(set) var presets: [VoicePreset]
+    @Published private(set) var recentLines: [SpokenLine]
+    @Published var errorMessage: String?
     @Published var selectedPresetID: VoicePreset.ID {
         didSet {
-            defaults.set(selectedPresetID.uuidString, forKey: Keys.selectedPresetID)
+            do {
+                try repository.saveSelectedPresetID(selectedPresetID)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
-    private enum Keys {
-        static let presets = "voicePresets"
-        static let selectedPresetID = "selectedVoicePresetID"
-    }
+    private let repository: MythosVoxRepository
 
-    private let defaults: UserDefaults
-    private let encoder = JSONEncoder()
+    init(repository: MythosVoxRepository = MythosVoxRepository()) {
+        self.repository = repository
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-
-        let decodedPresets = defaults.data(forKey: Keys.presets)
-            .flatMap { try? JSONDecoder().decode([VoicePreset].self, from: $0) }
-        let availablePresets = decodedPresets.flatMap { presets in
-            presets.isEmpty ? nil : presets
-        } ?? VoicePreset.defaults
-
-        presets = availablePresets
-
-        let storedSelection = defaults.string(forKey: Keys.selectedPresetID)
-            .flatMap(UUID.init(uuidString:))
-        selectedPresetID = storedSelection.flatMap { selection in
-            availablePresets.contains { $0.id == selection } ? selection : nil
-        } ?? availablePresets[0].id
+        do {
+            let snapshot = try repository.loadPresetSnapshot()
+            presets = snapshot.presets
+            selectedPresetID = snapshot.selectedPresetID
+            recentLines = try repository.recentLines()
+        } catch {
+            presets = VoicePreset.defaults
+            selectedPresetID = VoicePreset.defaults[0].id
+            recentLines = []
+            errorMessage = error.localizedDescription
+        }
     }
 
     var selectedPreset: VoicePreset {
         presets.first { $0.id == selectedPresetID } ?? presets[0]
+    }
+
+    func preset(for id: UUID) -> VoicePreset {
+        presets.first { $0.id == id } ?? selectedPreset
     }
 
     func updateSelected(_ transform: (inout VoicePreset) -> Void) {
@@ -46,7 +48,11 @@ final class PresetStore: ObservableObject {
         }
 
         transform(&presets[index])
-        persist()
+        do {
+            try repository.upsertPreset(presets[index])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func addPreset() {
@@ -54,11 +60,18 @@ final class PresetStore: ObservableObject {
             name: "New Preset",
             pitchCents: selectedPreset.pitchCents,
             distortionMix: selectedPreset.distortionMix,
-            reverbMix: selectedPreset.reverbMix
+            reverbMix: selectedPreset.reverbMix,
+            ttsVoice: selectedPreset.ttsVoice,
+            ttsRate: selectedPreset.ttsRate,
+            ttsLanguage: selectedPreset.ttsLanguage
         )
-        presets.append(preset)
-        selectedPresetID = preset.id
-        persist()
+        do {
+            try repository.appendPreset(preset)
+            presets.append(preset)
+            selectedPresetID = preset.id
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func duplicateSelected() {
@@ -67,11 +80,18 @@ final class PresetStore: ObservableObject {
             name: "\(sourcePreset.name) Copy",
             pitchCents: sourcePreset.pitchCents,
             distortionMix: sourcePreset.distortionMix,
-            reverbMix: sourcePreset.reverbMix
+            reverbMix: sourcePreset.reverbMix,
+            ttsVoice: sourcePreset.ttsVoice,
+            ttsRate: sourcePreset.ttsRate,
+            ttsLanguage: sourcePreset.ttsLanguage
         )
-        presets.append(copy)
-        selectedPresetID = copy.id
-        persist()
+        do {
+            try repository.appendPreset(copy)
+            presets.append(copy)
+            selectedPresetID = copy.id
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func deleteSelected() {
@@ -81,15 +101,32 @@ final class PresetStore: ObservableObject {
             return
         }
 
-        presets.remove(at: index)
-        selectedPresetID = presets[min(index, presets.count - 1)].id
-        persist()
+        do {
+            try repository.deletePreset(id: selectedPresetID)
+            presets.remove(at: index)
+            selectedPresetID = presets[min(index, presets.count - 1)].id
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
-    private func persist() {
-        guard let data = try? encoder.encode(presets) else {
-            return
+    func saveSpokenLine(text: String, preset: VoicePreset) throws {
+        let line = try repository.saveSpokenLine(
+            text: text,
+            presetID: preset.id,
+            language: preset.ttsLanguage
+        )
+        recentLines.insert(line, at: 0)
+        recentLines = Array(recentLines.prefix(8))
+    }
+
+    func markLineSpoken(_ line: SpokenLine) throws {
+        if let updatedLine = try repository.markLineSpoken(id: line.id),
+           let index = recentLines.firstIndex(where: { $0.id == line.id }) {
+            recentLines[index] = updatedLine
+            recentLines.sort {
+                ($0.lastSpokenAt ?? $0.createdAt) > ($1.lastSpokenAt ?? $1.createdAt)
+            }
         }
-        defaults.set(data, forKey: Keys.presets)
     }
 }
