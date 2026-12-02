@@ -1,8 +1,11 @@
+import AVFoundation
 import SwiftUI
 
 struct PresetEditorView: View {
     @ObservedObject var store: PresetStore
     let onChange: (VoicePreset) -> Void
+
+    private let voices = AVSpeechSynthesisVoice.speechVoices()
 
     var body: some View {
         Section("Voice effect") {
@@ -30,6 +33,24 @@ struct PresetEditorView: View {
                 range: 0...100,
                 step: 1,
                 formattedValue: "\(Int(store.selectedPreset.reverbMix))%"
+            )
+        }
+
+        Section("Speech voice") {
+            Picker("Voice", selection: voiceBinding) {
+                Text("System Default").tag("")
+                ForEach(voices, id: \.identifier) { voice in
+                    Text("\(voice.name) (\(voice.language))")
+                        .tag(voice.identifier)
+                }
+            }
+
+            effectSlider(
+                title: "Rate",
+                value: rateBinding,
+                range: AVSpeechUtteranceMinimumSpeechRate...AVSpeechUtteranceMaximumSpeechRate,
+                step: 0.01,
+                formattedValue: String(format: "%.2f", store.selectedPreset.ttsRate)
             )
         }
     }
@@ -66,6 +87,29 @@ struct PresetEditorView: View {
             get: { store.selectedPreset.reverbMix },
             set: { newValue in
                 updatePreset { $0.reverbMix = newValue }
+            }
+        )
+    }
+
+    private var voiceBinding: Binding<String> {
+        Binding(
+            get: { store.selectedPreset.ttsVoice ?? "" },
+            set: { identifier in
+                updatePreset { preset in
+                    preset.ttsVoice = identifier.isEmpty ? nil : identifier
+                    if let voice = voices.first(where: { $0.identifier == identifier }) {
+                        preset.ttsLanguage = voice.language
+                    }
+                }
+            }
+        )
+    }
+
+    private var rateBinding: Binding<Float> {
+        Binding(
+            get: { store.selectedPreset.ttsRate },
+            set: { newValue in
+                updatePreset { $0.ttsRate = newValue }
             }
         )
     }

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 struct VoicePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
@@ -6,19 +7,28 @@ struct VoicePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
     var pitchCents: Float
     var distortionMix: Float
     var reverbMix: Float
+    var ttsVoice: String?
+    var ttsRate: Float
+    var ttsLanguage: String
 
     init(
         id: UUID = UUID(),
         name: String,
         pitchCents: Float = 0,
         distortionMix: Float = 0,
-        reverbMix: Float = 0
+        reverbMix: Float = 0,
+        ttsVoice: String? = nil,
+        ttsRate: Float = AVSpeechUtteranceDefaultSpeechRate,
+        ttsLanguage: String = AVSpeechSynthesisVoice.currentLanguageCode()
     ) {
         self.id = id
         self.name = name
         self.pitchCents = pitchCents
         self.distortionMix = distortionMix
         self.reverbMix = reverbMix
+        self.ttsVoice = ttsVoice
+        self.ttsRate = ttsRate
+        self.ttsLanguage = ttsLanguage
     }
 }
 

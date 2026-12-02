@@ -1,35 +1,41 @@
 # MythosVox
 
-MythosVox is a native SwiftUI voice-effects workspace for iPad and Mac. This
-repository contains the first deliberately small product slice: live voice
-processing, editable presets, system text-to-speech, and user-supplied looping
-ambiance. It uses Apple frameworks only.
+MythosVox is a native SwiftUI app for turning dictated character lines into
+processed speech over optional ambiance. This slice prepares the speak side of
+the decided dictate → transcribe → synthesize pipeline. The dictation input
+itself comes later from echo-core.
 
-Voice cloning and generated ambiance are intentionally **not** part of this
-slice. They should be evaluated only after the local audio workflow is useful
-and stable.
+Live mic monitoring has been removed. The microphone is no longer connected
+directly into the effects graph.
 
-## Current capabilities
+## Current Capabilities
 
-- Live microphone monitoring through an `AVAudioEngine` effects graph.
-- Pitch adjustment expressed in cents (`-1200...1200`).
-- Distortion and reverb wet/dry controls.
+- Type a line, synthesize it with `AVSpeechSynthesizer`, route its PCM buffers
+  through the selected voice effects, and save it as a recent line.
+- Re-speak recent lines with their saved preset.
+- Pitch adjustment in cents (`-1200...1200`), distortion wet/dry mix, and
+  reverb wet/dry mix.
+- Per-preset TTS voice, speech rate, and language.
 - Editable, duplicable, and deletable voice presets.
-- Preset and selection persistence with `UserDefaults`.
-- Built-in text-to-speech through `AVSpeechSynthesizer`.
+- GRDB-backed SQLite persistence in
+  `Application Support/MythosVox/MythosVox.sqlite`.
+- One-time import of existing UserDefaults presets and selected preset.
 - User-selected audio imported into the sandbox and looped as ambiance.
 - Independent voice, speech, ambiance, and master volume controls.
 - One adaptive SwiftUI interface for native macOS and iPadOS.
-- Microphone, sandbox, file-access, and privacy-manifest configuration.
+
+Voice cloning, generated ambiance, dictation capture, transcription, recording,
+and export are intentionally outside this slice.
 
 ## Requirements
 
-- Xcode 26 or newer.
-- macOS 15 or newer.
-- iPadOS 18 or newer.
+- Xcode 27 or newer.
+- macOS 27 or newer.
+- iPadOS 27 or newer.
 
-The target builds in Swift 6 language mode against the latest installed SDK.
-There are no package-manager or third-party dependencies.
+The target builds in Swift 6 language mode. The only third-party dependency is
+[GRDB.swift](https://github.com/groue/GRDB.swift), pinned by Swift Package
+Manager with an up-to-next-major requirement from `7.12.1`.
 
 ## Run
 
@@ -37,167 +43,132 @@ There are no package-manager or third-party dependencies.
 2. Select the shared `MythosVox` scheme.
 3. Select a Mac, iPad simulator, or physical iPad.
 4. Configure your Apple development team when deploying to a physical device.
-5. Run, grant microphone permission, and use headphones while monitoring the
-   microphone to avoid acoustic feedback.
+5. Run, choose or edit a preset, type a line, and use **Speak & Save**.
 
-Command-line build checks on a Mac:
+Command-line checks:
 
 ```sh
-xcodebuild \
+xcodebuild test \
   -project MythosVox.xcodeproj \
   -scheme MythosVox \
   -destination 'platform=macOS' \
-  build
+  -derivedDataPath /tmp/dd-mv-speak \
+  CODE_SIGNING_ALLOWED=NO
 
-xcodebuild \
+xcodebuild build \
   -project MythosVox.xcodeproj \
   -scheme MythosVox \
   -destination 'generic/platform=iOS Simulator' \
-  CODE_SIGNING_ALLOWED=NO \
-  build
+  -derivedDataPath /tmp/dd-mv-speak-ios \
+  CODE_SIGNING_ALLOWED=NO
 ```
 
 ## Architecture
-
-The code is organized by responsibility rather than framework:
 
 ```text
 MythosVox/
 ├── App/
 │   └── MythosVoxApp.swift          App and scene entry point
 ├── Audio/
-│   └── AudioEngineController.swift Audio graph, playback, TTS, permissions
+│   └── AudioEngineController.swift Audio graph, TTS buffer scheduling, ambiance
 ├── Models/
-│   └── VoicePreset.swift           Codable domain model and seed presets
+│   └── VoicePreset.swift           Preset domain model and seed presets
 ├── Services/
-│   └── PresetStore.swift           Preset mutation and persistence
+│   ├── Persistence.swift           GRDB repository, migrations, legacy import
+│   └── PresetStore.swift           SwiftUI-facing preset and line state
 ├── Views/
-│   ├── ContentView.swift           Adaptive workspace and user actions
-│   └── PresetEditorView.swift      Focused preset bindings and controls
+│   ├── ContentView.swift           Workspace and line actions
+│   └── PresetEditorView.swift      Effects and TTS preset editing
 ├── MythosVox.entitlements          macOS sandbox/audio/file entitlements
 └── PrivacyInfo.xcprivacy           Required-reason API declaration
 ```
 
-### State ownership and data flow
+`ContentView` owns `PresetStore` and `AudioEngineController`. Views send user
+intent to those objects; they do not manipulate audio nodes or write SQLite
+directly. `PresetStore` remains the source of truth for visible presets,
+selection, and recent lines while `MythosVoxRepository` owns database reads,
+writes, migrations, and legacy import.
 
-`ContentView` owns exactly two long-lived observable objects:
-
-- `PresetStore` is the source of truth for presets and the selected preset.
-- `AudioEngineController` owns all AVFoundation objects and runtime audio
-  state.
-
-Views send user intent to those objects. They do not manipulate audio nodes or
-serialize data directly. Preset edits are applied immediately to the audio
-units and persisted. Both objects are `@MainActor`, keeping SwiftUI updates and
-audio graph mutation serialized without introducing an actor layer before one
-is needed.
-
-### Audio topology
-
-The live voice and ambiance paths join only at the engine's main mixer:
+## Audio Topology
 
 ```text
-Microphone input
+AVSpeechSynthesizer.write buffers
       │
       ▼
-AVAudioUnitTimePitch       pitch is set directly in cents
+Speech AVAudioPlayerNode      speech volume
       │
       ▼
-AVAudioUnitDistortion      wet/dry mix from the selected preset
+AVAudioUnitTimePitch          pitch in cents
       │
       ▼
-AVAudioUnitReverb          wet/dry mix from the selected preset
+AVAudioUnitDistortion         wet/dry mix from selected preset
       │
       ▼
-Voice mixer ───────────────┐
-                           ├──► Main mixer ──► System output
-Ambiance player            │        ▲
-      │                    │        │
-      ▼                    │    master volume
-Ambiance mixer ────────────┘
+AVAudioUnitReverb             wet/dry mix from selected preset
+      │
+      ▼
+Voice mixer ─────────────────┐
+                             ├──► Main mixer ──► System output
+Ambiance player              │        ▲
+      │                      │        │
+      ▼                      │    master volume
+Ambiance mixer ──────────────┘
 ```
 
-The graph is attached once and connected lazily after microphone permission is
-granted. Voice and ambiance volume are applied at their dedicated mixer nodes;
-master volume is applied at the main mixer.
+The engine starts on demand before speaking or ambiance playback. TTS buffers
+are converted to the graph input format when needed before being scheduled on
+the speech player. The app uses the macOS 27/iOS 27 throwing AVFAudio APIs:
+`connectNode(_:to:format:)` and `playAudio()`.
 
-Ambiance uses two queued copies of the selected file so callback latency does
-not normally introduce a gap. A monotonically increasing loop generation
-invalidates stale completion callbacks after stop, remove, or replacement.
+## Persistence
 
-### Text-to-speech boundary
+The database lives at:
 
-Text-to-speech intentionally uses `AVSpeechSynthesizer` as a separate system
-playback path. Speech volume is combined with the current master value when an
-utterance starts. This keeps the first slice small, reliable, and able to use
-installed system voices.
+```text
+Application Support/MythosVox/MythosVox.sqlite
+```
 
-Consequences of that choice:
+Migration `v1_voice_library` creates:
 
-- Preset effects do not process synthesized speech.
-- Changing speech or master volume does not alter an utterance already playing.
+- `presets(id TEXT PK, name, pitch_cents, distortion_mix, reverb_mix, tts_voice, tts_rate, tts_language, sort_order)`
+- `lines(id TEXT PK, text, transcript_raw, preset_id FK, language, created_at, last_spoken_at)`
+- `scripts(id, name, created_at)`
+- `script_lines(script_id, line_id, position)`
+- `app_state(key, value)` for the selected preset
 
-If processed TTS becomes a validated requirement, use
-`AVSpeechSynthesizer.write(_:toBufferCallback:)`, schedule those PCM buffers on
-an `AVAudioPlayerNode`, and mix that node into the graph before the pitch unit.
-That change should also introduce explicit microphone and TTS pre-effect mixer
-nodes so their levels remain independent.
+On first launch with an empty database, the repository imports legacy
+`UserDefaults` presets and selection. Decode failures throw before SQLite is
+changed, and the legacy defaults are left untouched. If no legacy presets
+exist, stable seed presets are inserted.
 
-### Persistence and file access
+## Platform Behavior
 
-`PresetStore` encodes `[VoicePreset]` as JSON into `UserDefaults`; the selected
-UUID is stored separately. Seed presets have stable UUIDs so selection remains
-valid before the user first edits a preset.
+- iPadOS configures `AVAudioSession` as `.playback` and mixes with other audio.
+- macOS uses the system audio route for playback.
+- The generated Info.plist keeps a microphone usage string for the later
+  dictation input.
+- macOS keeps App Sandbox, microphone input, and read-only user-selected file
+  access entitlements for the planned dictate step and ambiance import.
+- The privacy manifest still declares UserDefaults access because legacy preset
+  import reads the app's existing defaults.
 
-The SwiftUI file importer returns a security-scoped URL. The controller opens
-that scope only long enough to copy the audio into
-`Application Support/MythosVox`, then plays the sandboxed copy. This avoids
-retaining a security-scoped bookmark in the first slice.
+## Constraints
 
-The imported file is not restored into the UI after app relaunch yet. The copy
-is durable, but loading its metadata on startup is a deliberate follow-up.
-
-### Platform behavior
-
-- iPadOS configures `AVAudioSession` as `.playAndRecord`, uses the default
-  speaker, permits Bluetooth HFP, and mixes with other audio.
-- macOS relies on the system audio route and requests capture access through
-  `AVCaptureDevice`.
-- The generated Info.plist contains the microphone usage message.
-- macOS enables App Sandbox, microphone input, and read-only user-selected file
-  access.
-- The privacy manifest declares the app's own `UserDefaults` access.
-
-## Deliberate first-slice constraints
-
+- No live mic monitoring.
+- No dictation capture or transcription yet.
 - No voice cloning, model inference, cloud audio upload, accounts, or backend.
 - No generated ambiance.
 - No recording or export.
-- No per-preset TTS voice, speaking rate, or language.
 - No audio-session interruption or route-change recovery yet.
-- No restoration of the imported ambiance selection after relaunch.
-- No automated AVFoundation integration tests; audio behavior needs hardware or
-  simulator/manual verification.
+- No restoration of imported ambiance metadata after relaunch.
+- No automated AVFoundation integration tests; audio behavior still needs
+  manual device/simulator verification.
 
-These are scope boundaries, not hidden extension points. Add them only when a
-validated user workflow requires them.
+## Next Steps
 
-## Recommended next steps
-
-1. Build and manually exercise the project on a current Mac and iPad with wired,
-   speaker, and Bluetooth routes.
-2. Add audio interruption and route-change handling before distribution.
+1. Wire push-to-talk dictation through echo-core and Parakeet.
+2. Feed transcribed text into the existing line flow as `transcript_raw` plus
+   editable `text`.
 3. Persist and restore imported ambiance metadata.
-4. Add unit tests around `PresetStore` using an isolated `UserDefaults` suite.
-5. Add UI tests for preset editing, import errors, and engine start/stop states.
-6. Decide from user feedback whether TTS should pass through the voice-effects
-   graph before expanding the graph.
-7. Add recording/export only after output routing and interruption behavior are
-   stable.
-
-## Verification status
-
-The repository structure, source membership, XML, entitlements, privacy
-manifest, and whitespace were validated in the Linux authoring environment.
-That environment does not contain Xcode or Apple SDKs, so the macOS and iPadOS
-build commands above remain the first required handoff check.
+4. Add audio interruption and route-change handling.
+5. Add script UI on top of the existing `scripts` and `script_lines` tables.
